@@ -256,10 +256,37 @@ uninstall() {
         systemctl reset-failed Sing2-logrotate.service >/dev/null 2>&1   # 同上：只清自己的
     fi
 
+    # config.yml 里配在 ${CONF_DIR} 以外的日志也留着，而且从此没人轮转（上面删了
+    # /etc/logrotate.d/Sing2）。只按 config.yml 实际配置的路径说，不猜：目录名带 Sing2
+    # 的（出厂模板的 /var/log/Sing2）建议删整个目录；别的目录（例如直接放在 /var/log 下）
+    # 只建议删这个日志文件和它的轮转副本——绝不提示 rm -rf 一个公用目录。
+    # 必须在 config.yml 还在时读（卸载不删 ${CONF_DIR}，这里总读得到）。
+    local key f d rm_dirs="" rm_files="" keep=""
+    for key in AccessPath ErrorPath; do
+        f=$(config_log_path "$key") || continue
+        [[ "$f" == /* ]] || continue                   # 与 install.sh 的 ensure_log_dirs 一致：只认绝对路径
+        d=$(dirname -- "$f")
+        [[ "$d/" == "${CONF_DIR}/"* ]] && continue      # 在 ${CONF_DIR} 里，上面那条已经包括
+        if [[ "${d##*/}" =~ [Ss][Ii][Nn][Gg]2 ]]; then
+            [[ -d "$d" ]] || continue                   # 目录都不在就不提
+            [[ " $rm_dirs " == *" $d "* ]] || rm_dirs+=" $d"   # 两个日志同一个目录只列一次
+        else
+            compgen -G "${f}*" >/dev/null || continue   # 文件和轮转副本都不在就不提
+            rm_files+=" ${f}*"
+        fi
+        keep+="${keep:+、}${f}"
+    done
+
     echo ""
     echo -e "${green}卸载成功${plain}"
     echo -e "${yellow}配置目录 ${CONF_DIR} 已保留${plain}（含 config.yml 与证书）。"
-    echo -e "如需彻底清除：${green}rm -rf ${CONF_DIR}${plain}"
+    if [[ -n "$keep" ]]; then
+        echo -e "${yellow}日志也已保留${plain}：${keep}（卸载后不再轮转）。"
+        echo -e "如需彻底清除：${green}rm -rf ${CONF_DIR}${rm_dirs}${plain}"
+        [[ -n "$rm_files" ]] && echo -e "              ${green}rm -f${rm_files}${plain}"
+    else
+        echo -e "如需彻底清除：${green}rm -rf ${CONF_DIR}${plain}"
+    fi
     echo ""
     [[ $# == 0 ]] && before_show_menu
 }
