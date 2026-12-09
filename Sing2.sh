@@ -646,17 +646,49 @@ show_logrotate_status() {
     fi
     echo -e "日志轮转: ${green}已配置${plain}，由 ${green}${driver}${plain} 触发"
 
+    # 日志路径与 install.sh 的 install_logrotate 同一取法：config.yml 里配了的，没配就是
+    # ${CONF_DIR} 下的两个文件名。出厂模板如今把日志放在 /var/log/Sing2，老节点仍在 /etc/Sing2。
+    local access error
+    access=$(config_log_path AccessPath) || access="${CONF_DIR}/access.log"
+    error=$(config_log_path ErrorPath) || error="${CONF_DIR}/error.log"
+
     # 沙箱豁免。这一条是**预测性**的：不用等一天，装完就能判。
     #
     # 发行版的 logrotate.service 普遍带 ProtectSystem=full，它把 /etc 挂成只读，
-    # 而 Sing2 的日志出厂就在 /etc/Sing2/ 下。没有豁免时 logrotate 每天准时启动、
+    # 而老节点的日志就在 /etc/Sing2/ 下。没有豁免时 logrotate 每天准时启动、
     # 准时报 `Read-only file system`，而**状态文件的日期照样往前推**——所以下面
     # 那条「有没有产物」的检查要等到第二天才看得出来，这条现在就能看出来。
-    if systemctl cat logrotate.service 2>/dev/null | grep -q '^ProtectSystem=' &&
-       ! systemctl cat logrotate.service 2>/dev/null | grep -q "ReadWritePaths=.*${CONF_DIR}"; then
-        echo -e "          ${red}缺少沙箱豁免${plain}：logrotate.service 带 ${yellow}ProtectSystem${plain}，"
-        echo -e "          它把 /etc 挂成只读，而日志在 ${CONF_DIR} 下——轮转会每天失败。"
-        echo -e "          修：${green}sing2 update${plain}（会补写 ReadWritePaths 豁免）"
+    if systemctl cat logrotate.service 2>/dev/null | grep -q '^ProtectSystem='; then
+        local d seen=""
+        for d in "$(dirname -- "$access")" "$(dirname -- "$error")"; do
+            [[ "$d" == "$seen" ]] && continue
+            seen=$d
+            systemctl cat logrotate.service 2>/dev/null | grep -q "ReadWritePaths=.*${d}" && continue
+            echo -e "          ${red}缺少沙箱豁免${plain}：logrotate.service 带 ${yellow}ProtectSystem${plain}，"
+            case "$d" in
+                /etc|/etc/*) echo -e "          它把 /etc 挂成只读，而日志在 ${d} 下——轮转会每天失败。" ;;
+                *)           echo -e "          日志目录 ${d} 不在它的 ReadWritePaths 豁免里，可能被挂成只读、轮转失败。" ;;
+            esac
+            echo -e "          修：${green}sing2 update${plain}（会补写 ReadWritePaths 豁免）"
+        done
+    fi
+
+    # SELinux 为 Enforcing 时，cron / systemd 叫起的 logrotate 跑在 logrotate_t 域里，/etc 下的文件
+    # （etc_t）它只能读、不能写：轮转每天失败，audit 日志里还查不到（策略把这条拒绝静默了）。
+    # 这里只看标签是不是 etc_t（老节点的 /etc/Sing2 就是），便宜，菜单每次显示都能跑；真在那个域里
+    # 试一遍的完整检查在 install.sh 里（安装、sing2 update 都会跑）。
+    if [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]]; then
+        local key f ctx etc_logs=""
+        for key in AccessPath ErrorPath; do
+            f=$(config_log_path "$key") || continue
+            ctx=$(stat -c %C -- "$f" 2>/dev/null) || ctx=$(stat -c %C -- "$(dirname -- "$f")" 2>/dev/null) || continue
+            [[ "$(cut -d: -f3 <<<"$ctx")" == etc_t ]] && etc_logs+="${etc_logs:+、}${f}"
+        done
+        if [[ -n "$etc_logs" ]]; then
+            echo -e "          ${red}SELinux 会让轮转每天失败${plain}：${etc_logs} 是 ${yellow}etc_t${plain}，"
+            echo -e "          logrotate（logrotate_t 域）写不了，audit 日志里也查不到。"
+            echo -e "          修：把日志挪到 /var/log/Sing2，步骤见 ${green}sing2 update${plain} 的输出"
+        fi
     fi
 
     # ⚠ 状态文件里的日期**不是**「上次轮转成功」的证据。
@@ -670,28 +702,33 @@ show_logrotate_status() {
     #
     # 唯一可信的证据是**磁盘上有没有轮转产物**，所以下面先数产物、再报日期，
     # 并且在「有日期但没产物」时明确报警——那正是失败的形状。
-    local logdir="${CONF_DIR}"
+    local logdir
+    logdir=$(dirname -- "$access")
     local n_rotated
-    n_rotated=$(ls -1 "${logdir}"/access.log-* "${logdir}"/access.log.[0-9]* 2>/dev/null | wc -l)
+    n_rotated=$(ls -1 "${access}"-* "${access}".[0-9]* 2>/dev/null | wc -l)
 
     local state last
     for state in /var/lib/logrotate/status /var/lib/logrotate.status; do
         [[ -f "$state" ]] || continue
-        last=$(grep -F "${CONF_DIR}/access.log" "$state" 2>/dev/null | tail -1 | awk '{print $2}')
+        last=$(grep -F "${access}" "$state" 2>/dev/null | tail -1 | awk '{print $2}')
         [[ -n "$last" ]] && break
     done
 
     if [[ "$n_rotated" -gt 0 ]]; then
-        echo -e "          access.log 轮转产物: ${green}${n_rotated} 份${plain}${last:+（logrotate 上次处理: ${last}）}"
+        echo -e "          ${access##*/} 轮转产物: ${green}${n_rotated} 份${plain}${last:+（logrotate 上次处理: ${last}）}"
     elif [[ -n "$last" ]]; then
         local sz=""
-        [[ -f "${logdir}/access.log" ]] && sz=$(du -h "${logdir}/access.log" 2>/dev/null | awk '{print $1}')
+        [[ -f "${access}" ]] && sz=$(du -h "${access}" 2>/dev/null | awk '{print $1}')
         echo -e "          ${red}轮转从未成功${plain}：logrotate 上次处理于 ${yellow}${last}${plain}，"
-        echo -e "          但 ${logdir} 下没有任何轮转产物${sz:+（access.log 当前 ${red}${sz}${plain}）}"
+        echo -e "          但 ${logdir} 下没有任何轮转产物${sz:+（${access##*/} 当前 ${red}${sz}${plain}）}"
         echo -e "          排查（${yellow}别用 logrotate -d${plain}，它不带沙箱、永远通过）："
         echo -e "            ${green}systemctl start logrotate.service && journalctl -u logrotate.service -n 25${plain}"
-        echo -e "          最常见的原因是发行版给 logrotate.service 加了 ${yellow}ProtectSystem${plain}，"
-        echo -e "          把 /etc 挂成只读，而日志就在 ${logdir} 下。修：${green}sing2 update${plain}（会补写豁免）"
+        case "$logdir" in
+            /etc|/etc/*)
+                echo -e "          最常见的原因是发行版给 logrotate.service 加了 ${yellow}ProtectSystem${plain}，"
+                echo -e "          把 /etc 挂成只读，而日志就在 ${logdir} 下。修：${green}sing2 update${plain}（会补写豁免）"
+                ;;
+        esac
     else
         echo -e "          ${yellow}尚无轮转记录${plain}（刚安装时正常，首次触发后才会有）"
     fi

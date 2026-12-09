@@ -103,14 +103,14 @@ sing2 version      查看版本
 | `/etc/systemd/system/Sing2.service` | systemd 单元 |
 | `/etc/systemd/system/Sing2.service.d/memlimit.conf` | 内存软上限，**只在设置过时存在**（见「内存软上限」） |
 | `/usr/bin/sing2` | 本管理脚本 |
-| `/etc/Sing2/error.log` | 运行日志 |
-| `/etc/Sing2/access.log` | 逐连接访问日志 |
+| `/var/log/Sing2/error.log` | 运行日志（较早的版本装的节点在 `/etc/Sing2/` 下，见「日志」） |
+| `/var/log/Sing2/access.log` | 逐连接访问日志 |
 | `/etc/logrotate.d/Sing2` | 日志轮转配置 |
 | `/etc/systemd/system/Sing2-logrotate.timer` | 仅当系统本身没有轮转驱动时才自建 |
 
 卸载**不会**删除 `/etc/Sing2`（里面有配置、证书和分发凭据）。要彻底清除自行
-`rm -rf /etc/Sing2`。内存软上限的 `memlimit.conf` 会随卸载删除（里面有你自己加的其它设置时除外，
-见「内存软上限」）。
+`rm -rf /etc/Sing2`；日志目录 `/var/log/Sing2` 同样保留，不要了自行删除。内存软上限的
+`memlimit.conf` 会随卸载删除（里面有你自己加的其它设置时除外，见「内存软上限」）。
 
 ## 配置
 
@@ -217,8 +217,12 @@ systemd 会给什么，`sing2 memlimit` 还会对照运行中的进程。同一�
 
 | 文件 | 内容 |
 |---|---|
-| `/etc/Sing2/error.log` | 运行日志 |
-| `/etc/Sing2/access.log` | 逐连接访问日志 |
+| `/var/log/Sing2/error.log` | 运行日志 |
+| `/var/log/Sing2/access.log` | 逐连接访问日志 |
+
+目录由安装脚本建（`config.yml` 指向的日志目录不在时都会建上）。较早的版本出厂放在
+`/etc/Sing2/` 下；升级不改 `config.yml`，所以老节点还在那里——在 SELinux 为 Enforcing 的机器上
+（RHEL / AlmaLinux / Rocky 等的默认）要挪走，见下面「轮转」里的 SELinux 一节。
 
 ⚠ **配了 `ErrorPath` 之后日志就分成两半**：核心侧全部写进那个文件、不再进 journald，
 而 `[panel]` 行走 stdout、仍在 journald。日志命令会同时处理两边：
@@ -237,8 +241,8 @@ systemd 会给什么，`sing2 memlimit` 还会对照运行中的进程。同一�
 
 ```bash
 journalctl -u Sing2 -f          # [panel] 层
-tail -F /etc/Sing2/error.log
-tail -F /etc/Sing2/access.log
+tail -F /var/log/Sing2/error.log     # 老节点：/etc/Sing2/error.log
+tail -F /var/log/Sing2/access.log
 ```
 
 不想让日志分流，就把 `ErrorPath` 留空，运行日志会回到 journald。
@@ -248,11 +252,40 @@ tail -F /etc/Sing2/access.log
 安装脚本自动装 `logrotate` 并写入 `/etc/logrotate.d/Sing2`：**每天轮转、gzip 压缩、就地存放、
 保留 7 份**，文件名带日期（`access.log-20260726.gz`）。
 
-路径取自 `config.yml` 里**实际配置**的 `Log.AccessPath` / `Log.ErrorPath`，没配就用出厂路径。
+路径取自 `config.yml` 里**实际配置**的 `Log.AccessPath` / `Log.ErrorPath`。
 改了日志路径之后跑一次 `sing2 update`，轮转配置会跟着更新——不跑的话它还盯着旧路径，
 而真正在涨的那个文件没人管。
 
 最省事的确认方式是 `sing2 status`，它会显示由谁触发轮转、以及上次轮转的时间。
+
+#### SELinux（RHEL / AlmaLinux / Rocky 等）
+
+SELinux 为 Enforcing 时，cron 与 systemd 叫起的 logrotate 跑在 SELinux 的 `logrotate_t` 域里。
+它轮转得了 `/var/log` 下的文件（`var_log_t`），**改不了 `/etc` 下的文件**（`etc_t`）。日志放在
+`/etc/Sing2` 时轮转每天失败，日志一直涨到磁盘满，而且很难发现：
+
+- 失败只在系统日志里留一句（cron 触发的机器上是 `logrotate: ALERT exited abnormally with [1]`）；
+- 这条拒绝被 SELinux 策略静默了，`ausearch -m avc` 查不到；
+- 以 root 直接跑 `logrotate -d` 一切正常——那不在这个域里。
+
+安装和 `sing2 update` 在 Enforcing 的机器上会真在这个域里试一次轮转：用的是每个日志同目录、同标签
+的探针文件，真实日志不动。试不过就打印原因和下面的迁移步骤，**不会**说「日志轮转已配置」，也
+**不会**替你改 `config.yml`。`sing2 status` 看到日志是 `etc_t` 时也会标红。
+
+迁移（日志在 `/etc/Sing2` 的老节点）：
+
+```bash
+sing2 stop                                   # 先停：Sing2 监视 config.yml，一保存就热重载
+mkdir -p /var/log/Sing2 && restorecon -Rv /var/log/Sing2
+# 编辑 /etc/Sing2/config.yml 的 Log 段：
+#   ErrorPath: /var/log/Sing2/error.log
+#   AccessPath: /var/log/Sing2/access.log
+sing2 update                                 # 已是最新版也会照新路径重写 /etc/logrotate.d/Sing2，并重做检查
+sing2 start
+```
+
+旧的 `/etc/Sing2/*.log` 不再增长，不要了自行删除（可能很大）。自己确认标签：`ls -Z /var/log/Sing2`
+应是 `var_log_t`。
 
 #### `crontab -l` 是空的，不代表没配
 
@@ -276,7 +309,8 @@ ls -l /etc/cron.daily/logrotate      # 较老的发行版
 `sing2 generate` 生成的配置默认把 `Log.AccessPath` 与 `Log.ErrorPath` **都注释掉**，日志全部
 进 journald，磁盘上根本没有这两个文件——轮转配置里的 `missingok` 让 logrotate 对此一声不吭，
 症状和「轮转真的坏了」完全一样。安装时检测到这种情况会明确提示。要落盘就把这两行的注释
-去掉，路径改动后重跑 `sing2 update`。
+去掉，路径改动后重跑 `sing2 update`。SELinux 为 Enforcing 的机器上路径要放在 `/var/log` 下
+（例如 `/var/log/Sing2/`，先 `mkdir -p` 建好），理由见上面的 SELinux 一节。
 
 #### 访问日志涨得快的节点
 
