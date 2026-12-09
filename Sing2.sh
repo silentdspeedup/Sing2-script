@@ -1467,12 +1467,28 @@ generate_config_file() {
     mkdir -p "${CONF_DIR}"
     [[ -f "${CONF}" ]] && mv "${CONF}" "${CONF}.bak"
 
+    # 下面注释里提示的日志位置。SELinux 为 Enforcing 时 logrotate（logrotate_t 域）写不了 /etc 下的
+    # 文件，提示 ${CONF_DIR} 就是把人引到轮转每天失败的地方：改提示 /var/log/Sing2，并先把目录建好——
+    # 去掉注释一保存 Sing2 就热重载，那时目录得已经在（旧版 Sing2 不自己建，ErrorPath 的目录不在就起
+    # 不来）。轮转配置只在 sing2 update 时照 config.yml 重写，所以多一行注释说这件事。其它机器照旧。
+    local log_hint_dir=${CONF_DIR} log_hint_note=""
+    if [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]]; then
+        log_hint_dir=/var/log/Sing2
+        log_hint_note="  # SELinux 为 Enforcing：日志放 ${log_hint_dir}（/etc 下的 logrotate 写不了）。去掉注释后跑 sing2 update，轮转配置跟着改"
+        if [[ ! -d "$log_hint_dir" ]] && mkdir -p "$log_hint_dir"; then
+            command -v restorecon >/dev/null 2>&1 && restorecon "$log_hint_dir" >/dev/null 2>&1
+        fi
+    fi
+
     {
         cat <<EOF
 Log:
   Level: warning # none / error / warning / info / debug
-  AccessPath: # ${CONF_DIR}/access.log
-  ErrorPath: # ${CONF_DIR}/error.log
+EOF
+        [[ -n "$log_hint_note" ]] && echo "$log_hint_note"
+        cat <<EOF
+  AccessPath: # ${log_hint_dir}/access.log
+  ErrorPath: # ${log_hint_dir}/error.log
 
 AccessLog:
   Enable: false # 面板需实现 POST /mod_mu/users/accesslog

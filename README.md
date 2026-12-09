@@ -309,8 +309,9 @@ ls -l /etc/cron.daily/logrotate      # 较老的发行版
 `sing2 generate` 生成的配置默认把 `Log.AccessPath` 与 `Log.ErrorPath` **都注释掉**，日志全部
 进 journald，磁盘上根本没有这两个文件——轮转配置里的 `missingok` 让 logrotate 对此一声不吭，
 症状和「轮转真的坏了」完全一样。安装时检测到这种情况会明确提示。要落盘就把这两行的注释
-去掉，路径改动后重跑 `sing2 update`。SELinux 为 Enforcing 的机器上路径要放在 `/var/log` 下
-（例如 `/var/log/Sing2/`，先 `mkdir -p` 建好），理由见上面的 SELinux 一节。
+去掉，路径改动后重跑 `sing2 update`。SELinux 为 Enforcing 的机器上路径要放在 `/var/log` 下，
+理由见上面的 SELinux 一节：向导在这种机器上注释里提示的就是 `/var/log/Sing2/`，目录也先建好了；
+自己写别的路径就先 `mkdir -p` 建好。
 
 #### 访问日志涨得快的节点
 
