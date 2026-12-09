@@ -225,16 +225,35 @@ uninstall() {
         memlimit_drop
     fi
     systemctl daemon-reload
-    systemctl reset-failed
+    # 只清本服务的 failed 记录。不带单元名的 reset-failed 会清掉全机所有 failed 单元，
+    # 别的服务的失败记录也跟着没了。unit 文件删了之后 systemd 多半已经不认这个名字
+    # （not loaded），那就是本来没有记录可清，不算错。
+    systemctl reset-failed ${SERVICE}.service >/dev/null 2>&1
     rm -rf /usr/local/Sing2/
     rm -f /usr/bin/sing2 /usr/bin/Sing2
     rm -f /etc/logrotate.d/Sing2   # 留着会让系统每天为不存在的日志跑一次轮转
+    # 安装器给系统 logrotate.service 写的沙箱豁免（ReadWritePaths=/etc/Sing2）。留着它，
+    # 等 /etc/Sing2 被删掉，这个路径就不存在了，systemd 起不了 logrotate.service
+    # （status=226/NAMESPACE），整台机器的日志轮转都停。只删第一行是安装器文件头的那份
+    # （安装器每次安装、升级都整份重写它）；目录空了才删目录。
+    local lr_dropin=/etc/systemd/system/logrotate.service.d/sing2.conf lr_first=""
+    if [[ -f "$lr_dropin" ]]; then
+        IFS= read -r lr_first 2>/dev/null < "$lr_dropin"
+        if [[ "$lr_first" == "# 由 Sing2 安装脚本生成。"* ]]; then
+            rm -f "$lr_dropin"
+            rmdir "${lr_dropin%/*}" 2>/dev/null
+            systemctl daemon-reload
+        else
+            echo -e "${yellow}保留了 ${lr_dropin}${plain}：开头不是安装脚本的文件头，不需要了请自行删除"
+        fi
+    fi
     # 安装器在系统没有任何轮转驱动时会自建这个 timer（install.sh 的
     # ensure_logrotate_driver 第 3 条）。多数机器上它不存在，rm 是无害的。
     if systemctl cat Sing2-logrotate.timer >/dev/null 2>&1; then
         systemctl disable --now Sing2-logrotate.timer >/dev/null 2>&1
         rm -f /etc/systemd/system/Sing2-logrotate.timer /etc/systemd/system/Sing2-logrotate.service
         systemctl daemon-reload
+        systemctl reset-failed Sing2-logrotate.service >/dev/null 2>&1   # 同上：只清自己的
     fi
 
     echo ""
