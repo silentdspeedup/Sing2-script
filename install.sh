@@ -957,10 +957,10 @@ UNIT
 
 # ensure_log_dirs —— config.yml 里配了的日志路径，目录不在就建上。
 #
-# Sing2 自己不建目录：ErrorPath 的目录不在，Sing2 起不来；AccessPath 的目录不在，访问
-# 日志只告警、不写。出厂模板把日志放在 /var/log/Sing2（理由见 logrotate_selinux_check），
-# 全新安装时这个目录还不存在。已经在的目录一概不碰（标签也不碰）；新建的打一次
-# restorecon，拿到策略给这个位置的标签。只认绝对路径，没配的（注释掉、留空）不管。
+# 已发布的 Sing2（v0.11.0 及以前）自己不建目录：ErrorPath 的目录不在，Sing2 起不来；AccessPath
+# 的目录不在，访问日志只告警、不写。出厂模板把日志放在 /var/log/Sing2（理由见
+# logrotate_selinux_check），全新安装时这个目录还不存在。已经在的目录一概不碰（标签也不碰）；
+# 新建的打一次 restorecon，拿到策略给这个位置的标签。只认绝对路径，没配的（注释掉、留空）不管。
 # 从不改 config.yml。
 ensure_log_dirs() {
     local key p d top
@@ -1216,11 +1216,18 @@ EOF
     # "在真实执行环境里跑一次看它成不成"。
     #
     # 逐目录授权而不是整个关掉 ProtectSystem：只放开我们确实要写的那两个目录。
+    #
+    # ${CONF_DIR} 以外的目录前面加「-」：目录不在时 systemd 跳过这一项。不加的话豁免里的目录
+    # 一旦没了，logrotate.service 就起不来（status=226/NAMESPACE），整台机器的日志轮转都停——
+    # 而 /var/log/Sing2 这种只放日志的目录，清日志时整个删掉是常事。${CONF_DIR} 照旧不加：它在
+    # 就说明 Sing2 还装着，老节点的这份文件也就一字节不变。
     if systemctl cat logrotate.service >/dev/null 2>&1; then
-        local d1 d2 rwdirs
+        local d1 d2 rw1 rw2 rwdirs
         d1=$(dirname "$access")
         d2=$(dirname "$error")
-        if [[ "$d1" == "$d2" ]]; then rwdirs="$d1"; else rwdirs="$d1 $d2"; fi
+        rw1=$d1; [[ "$d1" == "$CONF_DIR" ]] || rw1="-${d1}"
+        rw2=$d2; [[ "$d2" == "$CONF_DIR" ]] || rw2="-${d2}"
+        if [[ "$d1" == "$d2" ]]; then rwdirs="$rw1"; else rwdirs="$rw1 $rw2"; fi
         mkdir -p /etc/systemd/system/logrotate.service.d
         cat > /etc/systemd/system/logrotate.service.d/sing2.conf <<EOF
 # 由 Sing2 安装脚本生成。发行版的 logrotate.service 用 ProtectSystem 把 /etc 挂成
@@ -1284,7 +1291,16 @@ EOF
         # /etc/Sing2 找 .gz 找不到，然后得出「轮转坏了」——症状和真坏一模一样。
         if ! config_log_path AccessPath >/dev/null && ! config_log_path ErrorPath >/dev/null; then
             echo -e "  ${yellow}注意：当前 config.yml 没有启用文件日志${plain}（Log.AccessPath / Log.ErrorPath 均为空），"
-            echo -e "  日志全部走 journald，这份轮转配置暂时空转。填上路径后自动生效。"
+            # 「自动生效」指的是照 sing2 generate 的注释填 ${CONF_DIR} 下那两个兜底路径。SELinux 为
+            # Enforcing 时那里的文件 logrotate 写不了，照着填就是轮转每天失败（向导这时提示的是
+            # /var/log/Sing2，也会先把目录建好），所以换一句真话。
+            if [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]]; then
+                echo -e "  日志全部走 journald，这份轮转配置暂时空转。要写文件日志，路径放在 ${green}/var/log/Sing2/${plain} 下"
+                echo -e "  （SELinux 为 Enforcing，/etc 下的 logrotate 写不了）：先 ${green}mkdir -p /var/log/Sing2${plain}，"
+                echo -e "  再填路径，然后跑 ${green}sing2 update${plain} 让轮转配置跟上。"
+            else
+                echo -e "  日志全部走 journald，这份轮转配置暂时空转。填上路径后自动生效。"
+            fi
         fi
     else
         echo -e "${yellow}日志轮转配置已写入，但系统上没有任何东西会执行它${plain}"
@@ -1593,8 +1609,8 @@ install_Sing2() {
             echo -e "本版配置模板已刷新到 ${green}${CONF_DIR}/config.yml.example${plain}（新增项、注释变化都在里面）"
             echo -e "  对照命令：${green}diff ${CONF_DIR}/config.yml ${CONF_DIR}/config.yml.example${plain}"
         fi
-        # 配置里的日志目录不在，Sing2 就起不来（它自己不建目录）。全新安装不在这里启动，
-        # 那条路由下面的 install_logrotate 建。
+        # 配置里的日志目录不在，Sing2 就起不来（v0.11.0 及以前的 Sing2 自己不建目录）。全新安装
+        # 不在这里启动，那条路由下面的 install_logrotate 建。
         ensure_log_dirs
         systemctl start Sing2
         sleep 2
