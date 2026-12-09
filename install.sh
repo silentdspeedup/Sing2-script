@@ -955,6 +955,198 @@ UNIT
     return 1
 }
 
+# ensure_log_dirs —— config.yml 里配了的日志路径，目录不在就建上。
+#
+# Sing2 自己不建目录：ErrorPath 的目录不在，Sing2 起不来；AccessPath 的目录不在，访问
+# 日志只告警、不写。出厂模板把日志放在 /var/log/Sing2（理由见 logrotate_selinux_check），
+# 全新安装时这个目录还不存在。已经在的目录一概不碰（标签也不碰）；新建的打一次
+# restorecon，拿到策略给这个位置的标签。只认绝对路径，没配的（注释掉、留空）不管。
+# 从不改 config.yml。
+ensure_log_dirs() {
+    local key p d top
+    for key in ErrorPath AccessPath; do
+        p=$(config_log_path "$key") || continue
+        [[ "$p" == /* ]] || continue
+        d=${p%/*}
+        [[ -n "$d" && ! -d "$d" ]] || continue
+        # 最上面一级新建的目录：restorecon 从它往下打。
+        top=$d
+        while [[ -n "${top%/*}" && ! -d "${top%/*}" ]]; do top=${top%/*}; done
+        if mkdir -p "$d" 2>/dev/null; then
+            command -v restorecon >/dev/null 2>&1 && restorecon -R "$top" >/dev/null 2>&1
+            echo -e "已建日志目录：${green}${d}${plain}（config.yml 的 Log.${key} 指向这里）"
+        else
+            echo -e "${yellow}建不了日志目录 ${d}${plain}（config.yml 的 Log.${key} 指向这里），这个日志会写不进去"
+        fi
+    done
+}
+
+# logrotate_selinux_check —— SELinux 为 Enforcing 时，在 logrotate 真正运行的那个域里试一次轮转。
+#
+# cron.daily、logrotate.timer、自建的 Sing2-logrotate.timer 叫起的 logrotate 都跑在 SELinux 的
+# logrotate_t 域里。这个域对 /etc 下的文件（etc_t）只能读、不能写，而 copytruncate 要以读写方式
+# 打开日志，于是日志放在 /etc/Sing2 时轮转每天失败：
+#     error: error opening /etc/Sing2/access.log: Permission denied
+# 而且看不见：这条拒绝被策略静默了（dontaudit），audit 日志里没有；root 直接跑 logrotate -d、
+# 上面复现 systemd 沙箱的检查都不在这个域里，照样通过。实例：一台 EL8 节点 access.log 涨到 31.7 GB。
+# /var/log 下是 var_log_t，这个域能轮转——所以出厂模板把日志放在 /var/log/Sing2。
+#
+# 怎么试：进这个域只能经 logrotate 本身（它是这个域唯一的入口，runcon 一个 shell 进去会被拒），
+# 所以真跑一次 logrotate -f，轮转的却是每个日志同目录下新建的探针文件。探针的标签照抄真实日志；
+# 日志还没生成时就是目录给新文件的标签，也就是 Sing2 将来建它时拿到的那个。SELinux 只按标签
+# 判，探针能被打开、复制、截断、压缩，真实日志就能——真实日志一个字节都不碰，系统的状态文件也
+# 不碰。配置放在 ${CONF_DIR}（etc_t：logrotate 要 mmap 配置，/var/lib/logrotate 下的文件这个域
+# 读得了、映射不了），状态文件放在 /var/lib/logrotate 下的临时目录（这个域能写的地方）。
+#
+# 返回 0：通过（LR_SE_PASSED=1），或不适用（不是 Enforcing、没配文件日志）；1：会失败，失败的
+# 键与路径在 LR_SE_KEYS / LR_SE_PATHS，logrotate 的 error 行在 LR_SE_ERRORS；2：验证不了，原因
+# 在 LR_SE_WHY。
+LR_SE_PASSED=0
+LR_SE_KEYS=()
+LR_SE_PATHS=()
+LR_SE_ERRORS=""
+LR_SE_WHY=""
+logrotate_selinux_check() {
+    LR_SE_PASSED=0; LR_SE_KEYS=(); LR_SE_PATHS=(); LR_SE_ERRORS=""; LR_SE_WHY=""
+    command -v getenforce >/dev/null 2>&1 || return 0
+    [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]] || return 0
+
+    local -a keys=() paths=() probes=()
+    local key p
+    for key in AccessPath ErrorPath; do
+        p=$(config_log_path "$key") || continue
+        [[ "$p" == /* ]] || continue   # 与 ensure_log_dirs 一致：只认绝对路径
+        keys+=("$key"); paths+=("$p")
+    done
+    [[ ${#paths[@]} -gt 0 ]] || return 0
+
+    local lr work conf
+    lr=$(command -v logrotate 2>/dev/null)
+    if [[ -z "$lr" ]] || ! command -v runcon >/dev/null 2>&1; then
+        LR_SE_WHY="本机没有 runcon"
+        return 2
+    fi
+    if ! work=$(mktemp -d /var/lib/logrotate/.sing2-selinux-check.XXXXXX 2>/dev/null); then
+        LR_SE_WHY="在 /var/lib/logrotate 下建不了临时目录"
+        return 2
+    fi
+    if ! conf=$(mktemp "${CONF_DIR}/.logrotate-selinux-check.XXXXXX" 2>/dev/null); then
+        rm -rf -- "$work"
+        LR_SE_WHY="在 ${CONF_DIR} 下建不了临时文件"
+        return 2
+    fi
+
+    local i probe out rc=0
+    for i in "${!paths[@]}"; do
+        p=${paths[$i]}
+        if ! probe=$(mktemp "$(dirname -- "$p")/.sing2-selinux-probe.XXXXXX" 2>/dev/null); then
+            LR_SE_WHY="在 $(dirname -- "$p") 里建不了探针文件"
+            rc=2
+            break
+        fi
+        probes+=("$probe")
+        if [[ -e "$p" ]] && ! chcon --reference="$p" -- "$probe" 2>/dev/null; then
+            LR_SE_WHY="给探针文件抄不了 ${p} 的标签"
+            rc=2
+            break
+        fi
+        echo "probe" > "$probe"
+    done
+
+    if [[ $rc == 0 ]]; then
+        # 指令照 /etc/logrotate.d/Sing2；不加 missingok：探针不见了也要报出来。
+        {
+            printf '%s\n' "${probes[@]}"
+            printf '{\n    rotate 7\n    compress\n    copytruncate\n    dateext\n'
+            printf '    dateformat -%%Y%%m%%d\n    su root root\n}\n'
+        } > "$conf"
+        chmod 600 "$conf"
+        out=$(runcon system_u:system_r:logrotate_t:s0 "$lr" -f -v -s "${work}/status" "$conf" 2>&1)
+        rc=$?
+        if [[ $rc -ge 125 ]]; then
+            # 125/126/127 是 runcon 自己的：没能以这个域运行 logrotate。
+            LR_SE_WHY="runcon 进不了 logrotate_t 域：${out%%$'\n'*}"
+            rc=2
+        else
+            LR_SE_ERRORS=$(grep '^error:' <<<"$out" | head -6)
+            local unknown=0
+            for i in "${!probes[@]}"; do
+                if grep -qF -- "${probes[$i]}" <<<"$LR_SE_ERRORS"; then
+                    LR_SE_KEYS+=("${keys[$i]}"); LR_SE_PATHS+=("${paths[$i]}")
+                elif ! compgen -G "${probes[$i]}-*" >/dev/null; then
+                    unknown=1
+                fi
+            done
+            if [[ ${#LR_SE_PATHS[@]} -gt 0 ]]; then
+                rc=1
+            elif [[ $rc != 0 || $unknown == 1 ]]; then
+                LR_SE_WHY="logrotate 没有照预期轮转探针文件${LR_SE_ERRORS:+：${LR_SE_ERRORS%%$'\n'*}}"
+                rc=2
+            else
+                LR_SE_PASSED=1
+            fi
+        fi
+    fi
+
+    # 探针名带随机后缀，下面的通配只会匹配到它自己和它的轮转产物。
+    for probe in "${probes[@]}"; do
+        rm -f -- "$probe" "$probe"-* "$probe".*
+    done
+    rm -f -- "$conf"
+    rm -rf -- "$work"
+    return $rc
+}
+
+# logrotate_selinux_report LEAD —— logrotate_selinux_check 返回 1 之后：说清原因，给出迁移步骤。
+# 只打印，从不改 config.yml——那是运维的文件，而且 Sing2 监视它、一保存就热重载。
+logrotate_selinux_report() {
+    local i p ctx
+    echo -e "  ${red}${1}${plain}：SELinux 为 Enforcing，logrotate 写不了这些日志——"
+    for i in "${!LR_SE_PATHS[@]}"; do
+        p=${LR_SE_PATHS[$i]}
+        if [[ -e "$p" ]]; then
+            ctx=$(stat -c %C -- "$p" 2>/dev/null)
+        else
+            ctx="$(stat -c %C -- "$(dirname -- "$p")" 2>/dev/null)（所在目录；文件还没生成）"
+        fi
+        echo -e "    Log.${LR_SE_KEYS[$i]}：${p}  ${yellow}${ctx}${plain}"
+    done
+    if [[ -n "$LR_SE_ERRORS" ]]; then
+        echo -e "  logrotate 的原话（在同目录、同标签的探针文件上试出来的，真实日志没动）："
+        printf '%s\n' "$LR_SE_ERRORS" | sed 's/^/    /'
+    fi
+    echo -e "  原因：cron / systemd 叫起的 logrotate 跑在 SELinux 的 logrotate_t 域里，只轮转得了日志类的标签"
+    echo -e "  （/var/log 下的 var_log_t 等）；/etc 下的文件（etc_t）它只能读、不能写。这条拒绝被策略静默了，"
+    echo -e "  audit 日志里查不到；root 直接跑 logrotate -d 照样通过。"
+    echo -e "  修法：把日志挪到 /var/log/Sing2（var_log_t，logrotate 能轮转）。本脚本不会替你改 config.yml："
+    echo -e "    1. ${green}sing2 stop${plain}    先停：Sing2 监视 config.yml，一保存就热重载"
+    echo -e "    2. ${green}mkdir -p /var/log/Sing2 && restorecon -Rv /var/log/Sing2${plain}"
+    local -a moves=()
+    for i in "${!LR_SE_PATHS[@]}"; do
+        p=${LR_SE_PATHS[$i]}
+        [[ "$p" == "/var/log/Sing2/${p##*/}" ]] && continue
+        moves+=("${LR_SE_KEYS[$i]}: /var/log/Sing2/${p##*/}")
+    done
+    if [[ ${#moves[@]} -gt 0 ]]; then
+        echo -e "    3. 编辑 ${green}${CONF_DIR}/config.yml${plain} 的 Log 段，改成："
+        for p in "${moves[@]}"; do
+            echo -e "         ${green}${p}${plain}"
+        done
+    else
+        echo -e "    3. config.yml 不用改（路径已经在 /var/log/Sing2，上一步把标签改回来就行）"
+    fi
+    echo -e "    4. ${green}sing2 update${plain}  已是最新版也会照新路径重写 /etc/logrotate.d/Sing2，并重做这项检查"
+    echo -e "    5. ${green}sing2 start${plain}"
+    echo -e "  旧日志留在原处、不再增长；不要了自行删除（可能很大）。"
+}
+
+# logrotate_selinux_unverified —— logrotate_selinux_check 返回 2：没能在那个域里试，就不报「已配置」。
+logrotate_selinux_unverified() {
+    echo -e "  ${yellow}但没能验证 SELinux 下它写得动这些日志${plain}（${LR_SE_WHY}）。"
+    echo -e "  SELinux 为 Enforcing 时 logrotate 跑在 logrotate_t 域里：/var/log 下的日志（var_log_t）它能轮转，"
+    echo -e "  /etc 下的（etc_t）不能。用 ${green}ls -Z${plain} 看日志的标签；在 /etc 下就照 README「日志 / 轮转」的 SELinux 一节挪走。"
+}
+
 # install_logrotate 生成 /etc/logrotate.d/Sing2。
 #
 # 几个选择的理由：
@@ -969,9 +1161,12 @@ UNIT
 #   noolddir      —— 就地保留，不搬到别处（与 XrayR 习惯一致）。
 #   maxsize       —— 见下方注释：只有在 logrotate 跑得比每天更勤时才有额外意义。
 #
-# 路径与 config.yml 里 Log.AccessPath / Log.ErrorPath 的出厂值一一对应，
-# 都固定在 ${CONF_DIR} 下。改了配置里的路径就自己调这份文件。
+# 路径取 config.yml 里实际配置的 Log.AccessPath / Log.ErrorPath，没配才用 ${CONF_DIR} 下的
+# 两个文件名（那时没有日志文件，轮转空转）。改了配置里的路径，重跑一次本脚本（sing2 update）。
 install_logrotate() {
+    # 先于 logrotate 在不在：目录不在 Sing2 就起不来，与轮转无关。
+    ensure_log_dirs
+
     command -v logrotate >/dev/null 2>&1 || {
         echo -e "${yellow}未安装 logrotate，跳过日志轮转配置${plain}"
         return 0
@@ -1063,13 +1258,27 @@ EOF
         fi
     fi
 
+    # 自检三：SELinux。上面两条都不在 logrotate 真正运行的 SELinux 域里，Enforcing 的机器上
+    # 照样通过（见 logrotate_selinux_check）。不是 Enforcing 时什么都不做、什么都不打印。
+    local se=0
+    logrotate_selinux_check || se=$?
+
     # 配置能解析 ≠ 会被执行。没有驱动就别报喜——那句「已配置」会让运维不再管这件事，
     # 而真相是日志会一直涨到磁盘满。
-    local driver
-    if driver=$(ensure_logrotate_driver); then
+    local driver="" have_driver=0
+    driver=$(ensure_logrotate_driver) && have_driver=1
+    if [[ $have_driver == 1 && $se == 1 ]]; then
+        echo -e "${yellow}日志轮转配置已写入${plain}：${access}、${error}，由 ${green}${driver}${plain} 触发"
+        logrotate_selinux_report "但在这台机器上它会每天失败"
+    elif [[ $have_driver == 1 && $se == 2 ]]; then
+        echo -e "${yellow}日志轮转配置已写入${plain}：${access}、${error}，由 ${green}${driver}${plain} 触发"
+        logrotate_selinux_unverified
+    elif [[ $have_driver == 1 ]]; then
         echo -e "${green}日志轮转已配置${plain}：${access}、${error}（每天，保留 7 份，gzip 压缩，就地存放）"
         echo -e "  由 ${green}${driver}${plain} 触发。logrotate 不是常驻进程，也不在 crontab 里——"
         echo -e "  要确认它真的会跑：${green}sing2 status${plain}（会显示驱动与上次轮转时间）"
+        [[ $LR_SE_PASSED == 1 ]] &&
+            echo -e "  SELinux 为 Enforcing：已在 logrotate 实际运行的 logrotate_t 域里试过轮转，写得动这些日志"
         # 轮转配置正确 ≠ 有东西可轮转。sing2 generate 默认把两个日志路径都注释掉，
         # 日志全进 journald，磁盘上根本没有这两个文件。不点破的话，用户会去
         # /etc/Sing2 找 .gz 找不到，然后得出「轮转坏了」——症状和真坏一模一样。
@@ -1083,6 +1292,11 @@ EOF
         echo -e "  既没有可用的 ${green}logrotate.timer${plain}，也没有在跑的 cron 提供 /etc/cron.daily。"
         echo -e "  处理：装上并启用其一，例如 ${green}systemctl enable --now logrotate.timer${plain}；"
         echo -e "  容器/最小化镜像里也可以由宿主定期执行 ${green}logrotate /etc/logrotate.d/Sing2${plain}"
+        if [[ $se == 1 ]]; then
+            logrotate_selinux_report "另外，就算有东西执行它，在这台机器上也会失败"
+        elif [[ $se == 2 ]]; then
+            logrotate_selinux_unverified
+        fi
     fi
 }
 
@@ -1379,6 +1593,9 @@ install_Sing2() {
             echo -e "本版配置模板已刷新到 ${green}${CONF_DIR}/config.yml.example${plain}（新增项、注释变化都在里面）"
             echo -e "  对照命令：${green}diff ${CONF_DIR}/config.yml ${CONF_DIR}/config.yml.example${plain}"
         fi
+        # 配置里的日志目录不在，Sing2 就起不来（它自己不建目录）。全新安装不在这里启动，
+        # 那条路由下面的 install_logrotate 建。
+        ensure_log_dirs
         systemctl start Sing2
         sleep 2
         if check_status; then
