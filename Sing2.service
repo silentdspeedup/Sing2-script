@@ -2,7 +2,7 @@
 Description=Sing2 Service
 # Points at this repo, not Sing2: that one is private, so the URL would 404 for
 # anyone reading `systemctl cat Sing2` on a node. Keep in sync with Sing2's
-# release/Sing2.service — install_unit prefers THAT copy (it ships inside the
+# release/Sing2.service: install_unit prefers THAT copy (it ships inside the
 # release zip) and only falls back to fetching this one.
 Documentation=https://github.com/silentdspeedup/Sing2-script
 After=network.target nss-lookup.target
@@ -14,7 +14,12 @@ Group=root
 Type=simple
 LimitAS=infinity
 LimitRSS=infinity
-LimitCORE=infinity
+# No core files. A core is the whole process image: every user's credentials,
+# the panel key and the TLS/REALITY private keys, in plain text on disk where
+# no log rotation reaches. Go writes none by default (GOTRACEBACK=single); a
+# panic's stack goes to the journal, which is what a crash is debugged from.
+# Keep in sync with install.sh's write_builtin_unit.
+LimitCORE=0
 # A proxy node's connection count IS its fd count; the default 1024 runs out
 # silently at a few hundred users. Kept ASCII-only on purpose: unit files are
 # parsed by PID 1 and some systemd builds are unhappy with non-ASCII content.
