@@ -79,8 +79,35 @@ before_show_menu() {
     show_menu
 }
 
+# run_install_sh [参数…] —— 取最新的 install.sh 来执行，返回它的退出码；没下载成返回 1。
+#
+# 先下载完、确认是脚本再执行，不写成 `bash <(curl -Ls …)`：服务器出错时 curl 照样把
+# 报错页交过来，bash 就去执行那一页，只剩一句看不出原因的 syntax error；连不上时交来的
+# 是空内容，bash 返回 0，会被当成装好了。
+run_install_sh() {
+    local tmpf err rc
+    tmpf=$(mktemp) || { echo -e "${red}无法创建临时文件${plain}"; return 1; }
+    echo "正在获取安装脚本（失败会自动重试，最多约半分钟）……"
+    err=$(curl -fsSL --retry 5 --connect-timeout 15 -o "$tmpf" \
+        "https://raw.githubusercontent.com/${SCRIPT_REPO}/master/install.sh" 2>&1)
+    rc=$?
+    if [[ $rc == 0 && $(head -c 2 "$tmpf") != '#!' ]]; then
+        rc=1 err="收到的不是脚本"
+    fi
+    if [[ $rc != 0 ]]; then
+        rm -f "$tmpf"
+        echo -e "${red}下载安装脚本失败${plain}：${err##*$'\n'}"   # 每次重试一行，只留最后一次的
+        echo -e "什么都没有改动。多半是 GitHub 临时出错，稍后再试；一直这样请检查本机能否连接 GitHub"
+        return 1
+    fi
+    bash "$tmpf" "$@"
+    rc=$?
+    rm -f "$tmpf"
+    return $rc
+}
+
 install() {
-    bash <(curl -Ls "https://raw.githubusercontent.com/${SCRIPT_REPO}/master/install.sh")
+    run_install_sh
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -104,13 +131,13 @@ update() {
         for a in "$@"; do [[ -n "$a" ]] && passthru+=("$a"); done
     fi
 
-    bash <(curl -Ls "https://raw.githubusercontent.com/${SCRIPT_REPO}/master/install.sh") "${passthru[@]}"
+    run_install_sh "${passthru[@]}"
     local rc=$?
     case $rc in
         0)  echo -e "${green}更新完成，已自动重启 Sing2，请用 sing2 log 查看运行日志${plain}"
             exit ;;
         10) ;;  # 已是最新，install.sh 自己说过了，别再报"更新完成"
-        *)  ;;  # 失败，install.sh 已经打印过原因
+        *)  ;;  # 失败，原因已经打印过
     esac
     [[ $# == 0 ]] && before_show_menu
 }
