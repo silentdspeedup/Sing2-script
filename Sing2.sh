@@ -87,7 +87,7 @@ before_show_menu() {
 run_install_sh() {
     local tmpf err rc
     tmpf=$(mktemp) || { echo -e "${red}无法创建临时文件${plain}"; return 1; }
-    echo "正在获取安装脚本（失败会自动重试，最多约半分钟）……"
+    echo "正在获取安装脚本（失败会自动重试，请稍等）……"
     err=$(curl -fsSL --retry 5 --connect-timeout 15 -o "$tmpf" \
         "https://raw.githubusercontent.com/${SCRIPT_REPO}/master/install.sh" 2>&1)
     rc=$?
